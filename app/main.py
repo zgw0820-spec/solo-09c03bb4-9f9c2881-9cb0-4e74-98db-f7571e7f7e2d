@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .engine import BusyError, DrillEngine, PlanRejected
+from .engine import BusyError, DrillEngine, PlanRejected, ResetInProgress
 from .models import ExecuteIn, ValidateIn
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -61,6 +61,25 @@ def get_ports() -> dict:
     }
 
 
+@app.get("/api/runs/{run_id}", tags=["drill"])
+def get_run(run_id: str) -> dict:
+    """按执行回执的演练号查询该次演练的实际进度（含已重置的旧演练）。"""
+    run = engine.get_run(run_id)
+    if run is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "RUN_NOT_FOUND", "message": f"演练 {run_id} 不存在或已过期。"},
+        )
+    current = engine.run is run
+    return {
+        "run": run.to_dict(),
+        "current": current,
+        "ports": [
+            port.to_dict() for port in engine.ports.values() if port.id in run.port_ids
+        ],
+    }
+
+
 @app.post("/api/plan/validate", tags=["drill"])
 def validate_plan(body: ValidateIn) -> dict:
     """只做方案核算，不改变任何供电状态。"""
@@ -101,6 +120,11 @@ async def execute(body: ExecuteIn) -> dict:
                 "message": str(exc),
                 "phase": engine.run.phase if engine.run is not None else None,
             },
+        ) from exc
+    except ResetInProgress as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "RESET_IN_PROGRESS", "message": str(exc), "phase": "resetting"},
         ) from exc
     return {"ok": True, "run_id": run.run_id, "phase": run.phase}
 

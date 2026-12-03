@@ -10,6 +10,8 @@
 - 页面每 0.5s 轮询并显示每个端口的**实际供电状态**与事件日志；
 - 所选端口全部确认断电后才提示「可以拆卸 PSU1」；
 - 断电失败时，已断和延迟较晚才断的端口**全部回滚恢复**，回滚完成前重试被服务端锁定（HTTP 409），恢复后才可重试。
+- 重置与执行可来自两个页面：**重置期间受理的执行会等重置完成后再下发**，回执的演练号可查实际进度；
+  重置不成功受理则明确提示稍后重试；旧演练迟到的断电/恢复作业不会在重置后改动端口。
 
 ---
 
@@ -29,8 +31,10 @@
 | 所选端口都确认断电才提示可拆 | `engine.py::_supervisor` → `phase=ready_remove` | 仅当全部 worker 成功落定才进入 `ready_remove`，横幅出现「可以拆卸故障电源 PSU1」 |
 | 失败后已断和晚些才断的端口都要恢复 | `engine.py::_rollback` | supervisor 先 `gather` 全部断电作业（含延迟最长、最晚生效的端口），再对所有 `off` 端口并发执行恢复；兜底 sweep 保证所选端口全部回到 `powered` |
 | 恢复后才可重试 | 运行阶段机 + `start_execution` 守卫 | `executing/rolling_back/ready_remove` 期间执行返回 409 `RUN_BUSY`；回滚结束 `phase=restored` 后才接受新执行；前端按钮与横幅重试同样按阶段门控 |
+| 重置/执行交接 | `engine.py::reset`、`_wait_for_reset`、`_run_is_current`；`GET /api/runs/{run_id}` | 重置期间受理的执行等重置完成再下发且回执号可查进度；不受理则 409 `RESET_IN_PROGRESS` 提示稍后重试；重置返回时全部端口已供电；旧演练迟到作业不生效 |
+| 实际状态才提示可拆 | `engine.py::_supervisor` 收尾复核 | 仅当所选端口**实际**全部 `off` 且实际剩余在供负载 ≤ 预算才进入 `ready_remove`，否则按失败回滚 |
 | Docker Compose 启动网页 | `Dockerfile`、`docker-compose.yml` | `docker compose up --build`，宿主 8000 端口（可用 `HOST_PORT` 覆盖），带健康检查 |
-| 交付前核对并自测 | `tests/`、`scripts/selftest.py`、`docs/selftest-run.txt` | 12 项 pytest + 32 项 live HTTP 端到端 + 20 项 jsdom 前端冒烟，全部通过（见第六节） |
+| 交付前核对并自测 | `tests/`、`scripts/selftest.py`、`docs/selftest-run.txt` | 17 项 pytest + 42 项 live HTTP 端到端 + jsdom 前端冒烟，全部通过（见第六节） |
 
 ---
 
@@ -44,17 +48,17 @@
 ├── .dockerignore / .gitignore
 ├── app/
 │   ├── main.py                 # FastAPI 路由：/、/api/health、/api/state、/api/ports、
-│   │                           #   /api/plan/validate、/api/execute、/api/reset
+│   │                           #   /api/plan/validate、/api/execute、/api/runs/{run_id}、/api/reset
 │   ├── models.py               # Pydantic 入参校验（预算>0、延迟区间、故障端口空值归一）
 │   ├── engine.py               # 样例交换机台账 + 核算规则 + 异步演练状态机/回滚
 │   └── static/
 │       ├── index.html          # 演练页结构（中文运维话术）
 │       ├── styles.css          # 响应式深色日志/状态主题，无外部 CDN
 │       └── app.js              # 轮询、勾选、校验/执行、场景按钮、日志渲染（原生 JS）
-├── tests/test_drill.py         # 12 项 pytest（TestClient，覆盖规则与状态机）
-├── scripts/selftest.py         # 32 项标准库端到端自测（打运行中的服务）
+├── tests/test_drill.py         # 17 项 pytest（TestClient，覆盖规则、状态机与重置/执行交接）
+├── scripts/selftest.py         # 42 项标准库端到端自测（打运行中的服务）
 ├── scripts/run-dev.sh          # 无 Docker 时一键建 venv、装依赖并启动
-└── docs/selftest-run.txt       # 最近一次 live 自测完整输出（32/32）
+└── docs/selftest-run.txt       # 最近一次 live 自测完整输出（42/42）
 ```
 
 ## 三、快速启动
@@ -108,9 +112,9 @@ python3 -m venv .venv
 ### 阶段机（`GET /api/state` 的 `phase`）
 
 ```
-idle ──execute(校验通过)──▶ executing ──全部成功──▶ ready_remove（提示可拆；需 reset 开下一轮）
+idle ──execute(校验通过)──▶ executing ──全部成功且实际状态达标──▶ ready_remove（提示可拆；需 reset 开下一轮）
                                 │
-                                └─任一端口失败─▶ rolling_back ──恢复完成──▶ restored
+                                └─任一端口失败/实际状态不达标─▶ rolling_back ──恢复完成──▶ restored
                                                                              │
                                             （restored 允许再次 execute；idle 同理）
 任意阶段 POST /api/reset ──取消在途作业并把全部端口归一化为 powered──▶ idle
@@ -120,8 +124,19 @@ idle ──execute(校验通过)──▶ executing ──全部成功──▶ 
   端口实际仍供电，回滚收尾时归一化为 `powered`，失败事实保留在 `run.failures` 与日志。
 - 回滚语义：失败由监督协程在**所有**断电作业落定后触发，因此 `off` 集合同时包含
   「先断的端口」和「延迟较长、晚些才断的端口」；恢复阶段对它们逐一执行带延迟的恢复。
-- 并发闸门：`executing/rolling_back/ready_remove` 下 `POST /api/execute` 返回
-  `409 {"detail":{"code":"RUN_BUSY", ...}}`；方案不通过返回 `400 {"detail":{"code":"PLAN_REJECTED","report":{...}}}`；
+- **交接语义（重置 ↔ 执行）**：
+  - 重置先置 `phase=resetting`、把旧 run 标记 `cancelled` 并取消/等待其全部作业，结束后才清空
+    当前 run 并归一化端口；因此 `POST /api/reset` 返回的快照必然是「全部端口已供电、阶段 idle」。
+  - 重置期间到达的 `POST /api/execute` 会等待重置完成后再真正下发；回执中的 `run_id` 一定对应
+    一个已下发的演练，可用 `GET /api/runs/{run_id}` 查其实时进度（旧演练归档后也可查，阶段为 `cancelled`）。
+  - 重置在 `RESET_WAIT_TIMEOUT`（默认 5s）内未完成时，执行**不受理**，返回
+    `409 {"detail":{"code":"RESET_IN_PROGRESS","message":"…请稍后重试…","phase":"resetting"}}`。
+  - 每个断电/恢复/监督协程在触碰端口前都会确认「自己仍是当前 run 且未被取消」，旧演练迟到的
+    断电与恢复作业因此不可能在重置完成后改动端口。
+- **可拆判定**：`ready_remove` 只在所选端口实际全部为 `off`、且实际剩余在供负载 ≤ 预算时成立；
+  否则记录 `post_check` 失败并回滚，绝不提示拆卸电源。
+- 并发闸门：`executing/rolling_back/resetting/ready_remove` 下 `POST /api/execute` 返回 409
+  （`RUN_BUSY` 或 `RESET_IN_PROGRESS`）；方案不通过返回 `400 {"detail":{"code":"PLAN_REJECTED","report":{...}}}`；
   参数非法由 Pydantic 返回 422。
 
 ### API 一览
@@ -133,6 +148,7 @@ idle ──execute(校验通过)──▶ executing ──全部成功──▶ 
 | GET | `/api/ports` | 端口台账 + 实时状态 + 汇总（轻量） |
 | POST | `/api/plan/validate` | 入参 `{budget_w, port_ids}`；纯核算，返回 `ok/reasons/warnings/各项功率/关键端口`，不改状态 |
 | POST | `/api/execute` | 入参在 validate 基础上增加 `delay_min/delay_max/restore_delay/fault_port_id/fault_mode`；服务端复算并启动异步演练，立即返回 `{ok,run_id,phase}` |
+| GET | `/api/runs/{run_id}` | 按执行回执的演练号查询实际进度（`run`/`current`/所选端口状态）；已重置的旧演练归档可查（`phase=cancelled`），未知号 404 |
 | POST | `/api/reset` | 取消在途任务、全部端口恢复初始供电，返回重置后快照 |
 
 ### 样例台账（协商功率，合计 82.25W）
@@ -157,24 +173,25 @@ Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.1.3。
 
 1. **静态检查**：`python -m compileall app tests scripts` 通过；`node --check app/static/app.js` 通过；
    `docker-compose.yml` 经 PyYAML 解析结构正确（服务 `poe-psu-drill`）。
-2. **pytest 单元/状态机测试**：`python -m pytest tests/ -q` → **12 passed**
-   （健康检查/首页资源、台账与 82.25W 合计、关键端口拒绝且无状态变更、超预算数字 51.15>40、
-   可行方案 64.25≤75/余量 10.75、未知端口/空选择/关键端口 HTTP 400、延迟区间 422、
-   成功路径 ready_remove 与实际负载 64.25W、ready 后重复执行 409、长延迟执行中并发 409、
-   超时故障回滚后三端口全 powered 且重试成功、`rejected` 故障模式回滚）。
+2. **pytest 单元/状态机测试**：`python -m pytest tests/ -q` → **17 passed**
+   （原有 12 项覆盖核算规则、关键端口/超预算退回、成功→可拆、409 锁、两种故障回滚与恢复后重试，
+   新增 5 项：重置期间受理的执行延后下发且回执号可查进度、重置超时不受理返回
+   `RESET_IN_PROGRESS` 并提示稍后重试、旧演练迟到断电/恢复作业不触碰端口、重置快照必为全供电 idle、未知演练号 404）。
 3. **Live HTTP 端到端自测**：以与 Dockerfile 相同的命令启动 uvicorn（`--host 0.0.0.0 --port 8000`），
-   运行 `python scripts/selftest.py http://127.0.0.1:8000` → **32 通过 / 0 失败**，
+   运行 `python scripts/selftest.py http://127.0.0.1:8000` → **42 通过 / 0 失败**，
    完整输出留存于 [`docs/selftest-run.txt`](docs/selftest-run.txt)。覆盖页面 HTML/静态资源、
-   全部核算分支、成功→可拆、409 锁、故障→回滚→恢复后重试、两种故障类型、重置。
-   自测中发现并修复了一个真实缺陷：回滚收尾时失败端口仍停留 `error` 态，已改为归一化 `powered`
-   （失败事实保留在 run/log），修复后全部测试转绿。
-4. **前端运行时冒烟（jsdom 真实加载 index.html + app.js 并点击场景）**：**20 项断言全部通过、
-   无未捕获异常/console.error**。验证了 10 行勾选表与 10 张状态卡渲染、下拉 11 项、
-   本地核算 82.25W、成功场景徽标变「可以拆卸电源」且 Gi1/0/3 卡片 `st-off`、ready 时执行按钮禁用、
-   重置回空闲且全供电、故障场景后 10 张卡片全部「供电中」、日志含「整体回滚/回滚完成」、
-   横幅重试按钮可再走一轮执行→回滚链路且日志新增事件。
-5. **服务日志**：整个测试过程 uvicorn 输出无 Traceback、无 500（400/409 为预期业务响应）；
-   `/docs` 与 `/openapi.json` 均 200，6 个 API 路径全部注册。
+   全部核算分支、成功→可拆、409 锁、故障→回滚→恢复后重试、两种故障类型、重置，
+   以及**交错操作**：先跑失败→恢复，再在另一路并发重置的同时执行已校验方案——放行时等重置完成再下发、
+   回执号可查实际进度、旧演练迟到作业 1.6s 后仍未改动端口；不放行时返回 `RESET_IN_PROGRESS`。
+   复核断言包括「新演练所选端口实际 `off`、实际剩余负载 75.05W ≤ 80W、旧演练端口仍 `powered`」。
+4. **交错压力测试（脚本不在交付物内）**：12 组随机的 reset/execute 混发、每组 20 个请求，
+   逐组校验终态自洽（`idle` 全供电 / `ready_remove` 所选端口全 `off` 且负载 ≤ 预算 / `restored` 全供电），
+   全部通过、无未预期异常。
+5. **前端运行时冒烟（jsdom 24.1.3 真实加载 index.html + app.js）**：**无未捕获异常/console.error**。
+   验证 10 行勾选表与 10 张状态卡渲染；`resetting` 阶段徽标显示「重置中」、执行按钮禁用、横幅为警示色且提示重置中；
+   `restored` 后可再次校验；服务端返回 `409 RESET_IN_PROGRESS` 时页面显示「重置尚未完成，本次执行未受理 / 请稍后重试」。
+6. **服务日志**：整个测试过程 uvicorn 输出无 Traceback、无 500（400/409 为预期业务响应）；
+   `/docs`、`/openapi.json` 与新增 `/api/runs/{run_id}` 均正常。
 
 复跑命令：
 
@@ -200,8 +217,13 @@ Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0；Node v22.23.4 + jsdom 24.1.3。
 3. 交换机为**仿真模型**：延迟是随机计时、失败由页面显式注入，未对接真实交换机的
    SNMP/SSH/Netconf，也没有随机故障概率与真实 PoE 功率读取；协商功率为内置样例台账。
 4. 前端已通过 jsdom 级交互与控制台错误检查，但**未做真实浏览器（Chrome/Firefox）截图与
-   跨浏览器/移动端真机验证**；CSS 已做响应式断点（1080px / 560px）。
-5. 按仓库约定，**未自动创建 git commit**；全部交付文件目前为工作区未跟踪/未提交状态，
+   跨浏览器/移动端真机验证**；CSS 已做响应式断点（1080px / 560px）。（本次修复仅对新增
+   `resetting` 阶段做了 jsdom 级断言，未重跑完整四场景点选脚本。）
+5. 已结束的 run 快照只在**进程内内存**保留最近 50 条（`GET /api/runs/{run_id}` 可查），
+   容器重启即丢失；真实生产需持久化操作审计。
+6. 重置等待中不受理的上限 `RESET_WAIT_TIMEOUT=5s` 为固定值，未做成可配置项；
+   重置耗时若因真实设备显著变长，本地演练可调大该常量。
+7. 按仓库约定，**未自动创建 git commit**；全部交付文件目前为工作区未跟踪/未提交状态，
    如需提交可告知，我会按规范在分支上提交并附 Co-Authored-By 行。
 
 ## 八、验收建议路径（人工）

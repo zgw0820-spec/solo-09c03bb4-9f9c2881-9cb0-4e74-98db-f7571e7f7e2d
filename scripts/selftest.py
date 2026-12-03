@@ -206,6 +206,68 @@ def main() -> int:
           "拒绝" in state["run"]["failures"][0]["detail"]
           and all(p["status"] == "powered" for p in state["ports"]))
 
+    # 10. 重置 ↔ 执行 交错交接（一页重置、另一页执行已校验方案）
+    reset()
+    # 先跑一次失败演练并恢复到 restored，模拟“一次断电失败并恢复后”的场景。
+    _, _, _ = req("POST", "/api/execute", payload_fault)
+    wait_phase({"restored"}, timeout=20)
+
+    import threading
+
+    old = {"budget_w": 75, "port_ids": ["Gi1/0/3"],
+           "delay_min": 1.4, "delay_max": 1.4, "restore_delay": 0.1}
+    status, receipt, _ = req("POST", "/api/execute", old)
+    old_run_id = receipt["run_id"]
+    check("交错前旧演练已下发", status == 200, old_run_id)
+
+    def do_reset():
+        req("POST", "/api/reset", {})
+
+    th = threading.Thread(target=do_reset)
+    th.start()
+    time.sleep(0.05)
+    new = {"budget_w": 80, "port_ids": ["Gi1/0/4"],
+           "delay_min": 0.05, "delay_max": 0.05, "restore_delay": 0.05}
+    status, receipt, raw = req("POST", "/api/execute", new)
+    th.join(timeout=10)
+    new_run_id = receipt.get("run_id") if isinstance(receipt, dict) else None
+
+    if status == 200:
+        check("重置期间的执行被受理并获得演练号", bool(new_run_id), str(receipt))
+        state = wait_phase({"ready_remove"}, timeout=20)
+        check("受理的执行在重置完成后真正下发并完成",
+              state["run"]["run_id"] == new_run_id and state["phase"] == "ready_remove")
+        _, lookup, _ = req("GET", f"/api/runs/{new_run_id}")
+        check("按回执演练号可查到实际进度",
+              lookup["run"]["run_id"] == new_run_id
+              and lookup["run"]["phase"] == "ready_remove")
+        p3 = next(p for p in state["ports"] if p["id"] == "Gi1/0/3")
+        p4 = next(p for p in state["ports"] if p["id"] == "Gi1/0/4")
+        check("旧演练迟到的断电未改动端口", p3["status"] == "powered", p3["status"])
+        check("新演练所选端口实际断电", p4["status"] == "off", p4["status"])
+        check("实际剩余负载=75.05W ≤ 预算 80W",
+              abs(state["totals"]["active_load_w"] - 75.05) < 0.01,
+              f"active={state['totals']['active_load_w']}")
+    else:
+        check("重置期间的执行未被受理时明确提示稍后重试",
+              status == 409 and receipt["detail"]["code"] in ("RESET_IN_PROGRESS",),
+              f"status={status} body={raw}")
+
+    _, old_lookup, _ = req("GET", f"/api/runs/{old_run_id}")
+    check("旧演练按回执号可查到 cancelled",
+          old_lookup["run"]["phase"] == "cancelled", str(old_lookup.get("run", {}).get("phase")))
+
+    # 重置返回的瞬间必须全部端口已供电，且迟到的旧作业不再改动端口。
+    reset_state = req("POST", "/api/reset", {})[1]
+    check("重置快照全部端口供电、阶段 idle",
+          reset_state["phase"] == "idle"
+          and all(p["status"] == "powered" for p in reset_state["ports"]))
+    time.sleep(1.6)  # 越过旧演练 1.4s 的断电延迟
+    _, late, _ = req("GET", "/api/state")
+    check("旧演练迟到的断电/恢复作业未再改动任何端口",
+          late["phase"] == "idle" and all(p["status"] == "powered" for p in late["ports"]),
+          str([(p["id"], p["status"]) for p in late["ports"] if p["status"] != "powered"]))
+
     reset()
     print(f"\n== 自测结果：{PASS} 通过 / {FAIL} 失败 ==")
     return 1 if FAIL else 0

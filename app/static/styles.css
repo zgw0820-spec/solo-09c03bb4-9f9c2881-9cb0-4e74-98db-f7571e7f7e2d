@@ -236,6 +236,8 @@ input:disabled, select:disabled { background: #f1f4f9; color: var(--ink-3); curs
 .banner-err h3 { color: #9c2424; }
 .banner-warn { background: linear-gradient(120deg, #fef6e8, #fdeed3); border-color: #f0d29a; }
 .banner-warn h3 { color: #8a5406; }
+.banner-resetting { background: linear-gradient(120deg, #fef6e8, #fdeed3); border-color: #f0d29a; }
+.banner-resetting h3 { color: #8a5406; }
 .spinner { width: 16px; height: 16px; border: 2.5px solid rgba(124,58,237,.25); border-top-color: var(--run);
   border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; vertical-align: -3px; margin-right: 7px; }
 @keyframes spin { to { transform: rotate(360deg); } }

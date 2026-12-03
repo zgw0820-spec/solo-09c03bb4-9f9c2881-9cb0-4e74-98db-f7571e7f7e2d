@@ -15,8 +15,17 @@
     powered     供电中（含断电失败但实际仍供电的端口）
     shutting    断电指令已下发，延迟等待中（实际尚未断电）
     off         已确认断电，无 PoE 输出
-    error       断电失败，端口仍实际供电
+    error       断电失败，端口实际仍供电
     restoring   回滚恢复供电中
+
+交接语义（重置与执行交错）：
+* 重置开始时先把当前 run 标记为 ``cancelled``，取消并等待其全部作业落定，
+  随后才把 ``self.run`` 置空、把全部端口归一化为 ``powered``。旧 run 的作业在
+  每次触碰端口前都检查 ``run 仍是当前 run 且未被取消``，因此迟到的断电/恢复
+  作业不可能在重置完成后改动端口。
+* 重置期间到达的执行请求不会与重置交错：它等待重置完成（返回的 ``run_id``
+  必定对应一个已真正下发的 run，可用 ``GET /api/runs/{run_id}`` 查询进度）；
+  若等待超时则明确拒绝并提示稍后重试（``ResetInProgress``）。
 """
 from __future__ import annotations
 
@@ -80,13 +89,15 @@ class Run:
     restore_delay: float
     fault_port_id: Optional[str]
     fault_mode: str
-    phase: str = "executing"  # executing | ready_remove | rolling_back | restored
+    phase: str = "executing"  # executing | ready_remove | rolling_back | restored | cancelled
+    cancelled: bool = False
     started_at: float = field(default_factory=_now)
     finished_at: Optional[float] = None
     off_confirmed: list[str] = field(default_factory=list)
     restored_ports: list[str] = field(default_factory=list)
     failures: list[dict[str, Any]] = field(default_factory=list)
     failure_summary: Optional[str] = None
+    cancelled_at: Optional[float] = None
     tasks: set[asyncio.Task] = field(default_factory=set)
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,8 +111,10 @@ class Run:
             "fault_port_id": self.fault_port_id,
             "fault_mode": self.fault_mode,
             "phase": self.phase,
+            "cancelled": self.cancelled,
             "started_at": round(self.started_at, 3),
             "finished_at": round(self.finished_at, 3) if self.finished_at else None,
+            "cancelled_at": round(self.cancelled_at, 3) if self.cancelled_at else None,
             "off_confirmed": self.off_confirmed,
             "restored_ports": self.restored_ports,
             "failures": self.failures,
@@ -121,14 +134,27 @@ class BusyError(RuntimeError):
     """当前演练尚未到达可再次执行的阶段。"""
 
 
+class ResetInProgress(RuntimeError):
+    """重置尚未完成，本次执行未被受理，请稍后重试。"""
+
+
 class DrillEngine:
     """单例式仿真引擎：端口台账、演练运行态、事件日志。"""
+
+    #: 重置期间到达的执行请求最长等待时间；超时则明确拒绝并提示稍后重试。
+    RESET_WAIT_TIMEOUT = 5.0
+    #: 保留多少条已结束 run 的快照供按演练号查询。
+    HISTORY_LIMIT = 50
 
     def __init__(self) -> None:
         self.ports: dict[str, Port] = {}
         for port in self._seed_ports():
             self.ports[port.id] = port
         self.run: Optional[Run] = None
+        # 已结束/被取消的 run 保留快照，供按回执的演练号查询实际进度。
+        self.history: dict[str, Run] = {}
+        self._resetting = False
+        self._reset_done: Optional[asyncio.Event] = None
         self.logs: list[dict[str, Any]] = []
         self._log_seq = 0
         self.sim_defaults: dict[str, Any] = {
@@ -293,16 +319,51 @@ class DrillEngine:
 
     def snapshot(self) -> dict[str, Any]:
         run = self.run
+        if self._resetting:
+            phase = "resetting"
+        else:
+            phase = run.phase if run is not None else "idle"
         return {
             "server_time": _now(),
             "switch": self.switch,
-            "phase": run.phase if run is not None else "idle",
+            "phase": phase,
             "run": run.to_dict() if run is not None else None,
             "ports": [p.to_dict() for p in self.ports.values()],
             "totals": self._totals(),
             "logs": list(self.logs[-200:]),
             "sim_defaults": self.sim_defaults,
         }
+
+    # ------------------------------------------------------- run 生命周期辅助
+    def _run_is_current(self, run: Run) -> bool:
+        """run 未被重置取消、且仍是引擎当前 run 时才允许改动端口/阶段。"""
+        return not run.cancelled and self.run is run
+
+    def _archive_run(self, run: Run) -> None:
+        """保留 run 快照供 ``GET /api/runs/{run_id}`` 查询实际进度。"""
+        self.history[run.run_id] = run
+        while len(self.history) > self.HISTORY_LIMIT:
+            oldest = min(self.history.values(), key=lambda r: r.started_at)
+            del self.history[oldest.run_id]
+
+    def get_run(self, run_id: str) -> Optional[Run]:
+        run = self.run
+        if run is not None and run.run_id == run_id:
+            return run
+        return self.history.get(run_id)
+
+    async def _wait_for_reset(self) -> None:
+        """重置期间到达的执行请求在此等待；超时则明确不受理。"""
+        while self._resetting:
+            event = self._reset_done
+            if event is None:
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=self.RESET_WAIT_TIMEOUT)
+            except asyncio.TimeoutError as exc:
+                raise ResetInProgress(
+                    "演练正在重置，本次执行未被受理；请稍后重试（等待重置完成后再点击“执行断电”）。"
+                ) from exc
 
     # ------------------------------------------------------------- 执行断电
     async def start_execution(
@@ -316,12 +377,19 @@ class DrillEngine:
         fault_port_id: Optional[str],
         fault_mode: str,
     ) -> Run:
+        # 重置期间到达的执行：先等待重置完成再继续下发；重置未完成则不受理。
+        # 让出一次事件循环，确保已登记的取消/重置逻辑先推进。
+        await self._wait_for_reset()
+
         if self.run is not None and self.run.phase in ("executing", "rolling_back"):
             raise BusyError("当前演练正在执行（断电或回滚中），请等待本次流程结束后再操作。")
         if self.run is not None and self.run.phase == "ready_remove":
             raise BusyError(
                 "所选端口已全部确认断电并满足拆卸条件；请先“重置演练”开始下一轮。"
             )
+        if self.run is not None:
+            # 上一轮已结束（restored 等）：归档后再开始新一轮。
+            self._archive_run(self.run)
 
         report = self.evaluate(budget_w, port_ids, require_selection=True)
         if not report["ok"]:
@@ -399,10 +467,15 @@ class DrillEngine:
         try:
             await asyncio.sleep(max(0.0, delay))
         except asyncio.CancelledError:
-            port.status = "powered"
-            port.message = "断电作业随演练重置被取消，端口保持供电"
-            port.updated_at = _now()
+            if self._run_is_current(run):
+                port.status = "powered"
+                port.message = "断电作业随演练重置被取消，端口保持供电"
+                port.updated_at = _now()
             raise
+
+        # 旧演练迟到的断电作业：run 已被重置取消/替换时绝不改动端口。
+        if not self._run_is_current(run):
+            return {"port_id": pid, "result": "stale"}
 
         if will_fail:
             if run.fault_mode == "rejected":
@@ -436,6 +509,8 @@ class DrillEngine:
 
     async def _supervisor(self, run: Run, worker_tasks: list[asyncio.Task]) -> None:
         results = await asyncio.gather(*worker_tasks, return_exceptions=True)
+        if not self._run_is_current(run):
+            return
         for result in results:
             if isinstance(result, BaseException):
                 self.add_log("error", f"断电作业发生未预期异常：{result!r}")
@@ -448,9 +523,32 @@ class DrillEngine:
             await self._rollback(run)
             return
 
+        # 拆卸提示以“实际状态”为准：所选端口必须全部确认断电，且实际剩余在供负载
+        # 不超过预算。任一条件不满足都不得提示可拆，按失败回滚处理。
+        not_off = [pid for pid in run.port_ids if self.ports[pid].status != "off"]
+        active = self._totals()["active_load_w"]
+        if not_off or active > run.budget_w + 1e-9:
+            detail_parts: list[str] = []
+            if not_off:
+                detail_parts.append(
+                    "所选端口未全部确认断电（" + "、".join(not_off) + "）"
+                )
+            if active > run.budget_w + 1e-9:
+                detail_parts.append(
+                    f"实际剩余在供负载 {active:.2f}W > 预算 {run.budget_w:.2f}W"
+                )
+            detail = "；".join(detail_parts)
+            run.failures.append(
+                {"port_id": "unknown", "name": "-",
+                 "mode": "post_check", "detail": detail, "at": _now()}
+            )
+            run.failure_summary = detail
+            self.add_log("error", f"拆卸条件未满足：{detail}；不得拆卸电源，启动整体回滚。")
+            await self._rollback(run)
+            return
+
         run.phase = "ready_remove"
         run.finished_at = _now()
-        active = self._totals()["active_load_w"]
         self.add_log(
             "success",
             f"全部 {len(run.port_ids)} 个所选端口均已确认断电；页面实际在供负载 "
@@ -464,6 +562,8 @@ class DrillEngine:
 
     # ------------------------------------------------------------- 失败回滚
     async def _rollback(self, run: Run) -> None:
+        if not self._run_is_current(run):
+            return
         run.phase = "rolling_back"
         failed_ids = [f["port_id"] for f in run.failures if f.get("port_id") in self.ports]
         self.add_log(
@@ -499,6 +599,8 @@ class DrillEngine:
 
         if restore_tasks:
             await asyncio.gather(*restore_tasks, return_exceptions=True)
+        if not self._run_is_current(run):
+            return
 
         # 兜底 sweep：回滚结束后所选端口都应处于“实际供电中”。
         # 断电失败的端口本就未断电（error 仅表示断电动作失败），这里归一化为 powered；
@@ -530,6 +632,8 @@ class DrillEngine:
         )
 
     async def _restore_worker(self, run: Run, pid: str, delay: float) -> None:
+        if not self._run_is_current(run):
+            return
         port = self.ports[pid]
         port.status = "restoring"
         port.message = f"恢复供电指令已下发，模拟 {delay:.2f}s 后恢复"
@@ -538,10 +642,14 @@ class DrillEngine:
         try:
             await asyncio.sleep(max(0.0, delay))
         except asyncio.CancelledError:
-            port.status = "powered"
-            port.message = "恢复作业随演练重置被取消，端口保持供电"
-            port.updated_at = _now()
+            if self._run_is_current(run):
+                port.status = "powered"
+                port.message = "恢复作业随演练重置被取消，端口保持供电"
+                port.updated_at = _now()
             raise
+        # 旧演练迟到的恢复作业同样不得改动端口。
+        if not self._run_is_current(run):
+            return
         port.status = "powered"
         port.message = "供电正常（回滚恢复完成）"
         port.updated_at = _now()
@@ -551,18 +659,58 @@ class DrillEngine:
 
     # ---------------------------------------------------------------- 重置
     async def reset(self) -> dict[str, Any]:
-        """取消未完成作业并把全部端口恢复到初始供电状态（用于开始下一轮演练）。"""
-        run = self.run
-        if run is not None:
-            tasks = list(run.tasks)
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-        for port in self.ports.values():
-            port.status = "powered"
-            port.message = "供电正常（演练已重置）"
-            port.updated_at = _now()
-        self.run = None
-        self.add_log("info", "演练已重置：未完成作业已取消，全部端口恢复初始供电状态。")
+        """取消未完成作业并把全部端口恢复到初始供电状态（用于开始下一轮演练）。
+
+        交接保证：
+        * 先置 ``_resetting`` 并标旧 run ``cancelled``，再取消/等待旧作业全部落定；
+          旧作业在触碰端口前都会检查自己是否仍是当前 run，因此迟到作业无效。
+        * 重置期间到达的 ``start_execution`` 在 ``_wait_for_reset`` 上等待，
+          重置完成后才真正下发，回执的 run_id 可查到实际进度。
+        * 仅当旧作业全部结束后才把端口统一归一化为 powered 并清空 ``self.run``，
+          因此重置成功返回时全部端口必定已恢复供电。
+        """
+        # 已有重置在进行：等待它完成即可（幂等）。
+        while self._resetting:
+            event = self._reset_done
+            if event is None:
+                break
+            await event.wait()
+
+        self._resetting = True
+        self._reset_done = asyncio.Event()
+        try:
+            run = self.run
+            if run is not None:
+                # 只把仍在途的 run 标记为“取消”；已完成的 run 保留真实阶段。
+                if run.phase in ("executing", "rolling_back"):
+                    run.cancelled = True
+                    run.cancelled_at = _now()
+                    tasks = list(run.tasks)
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    run.phase = "cancelled"
+                else:
+                    tasks = list(run.tasks)
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                self._archive_run(run)
+
+            # 旧作业已全部落定且不会再生效，此时归一化端口是最终状态。
+            for port in self.ports.values():
+                port.status = "powered"
+                port.message = "供电正常（演练已重置）"
+                port.updated_at = _now()
+            self.run = None
+            self.add_log("info", "演练已重置：未完成作业已取消，全部端口恢复初始供电状态。")
+        finally:
+            self._resetting = False
+            event = self._reset_done
+            self._reset_done = None
+            if event is not None:
+                event.set()
+        # finally 已清掉 resetting 标志，返回的快照阶段为 idle。
         return self.snapshot()

@@ -17,6 +17,7 @@ const STATUS_META = {
 
 const PHASE_META = {
   idle:          { badge: ['空闲 · 待方案', 'badge-idle'],  icon: '🧭', title: '待命' },
+  resetting:     { badge: ['重置中',         'badge-warn'],  icon: '🧹', title: '正在取消在途作业并恢复全部端口供电…' },
   executing:     { badge: ['断电执行中',     'badge-run'],   icon: '⚡', title: '正在按协商功率逐口断电…' },
   ready_remove:  { badge: ['可以拆卸电源',   'badge-ok'],    icon: '✅', title: '所选端口全部确认断电 —— 可以拆卸 PSU1' },
   rolling_back:  { badge: ['失败回滚中',     'badge-err'],   icon: '⚠️', title: '断电失败，正在整体回滚恢复…' },
@@ -225,6 +226,12 @@ function renderErrorVerdict(err) {
     return;
   }
   if (err.status === 409) {
+    const code = err.data?.detail?.code;
+    if (code === 'RESET_IN_PROGRESS') {
+      html = `<div class="verdict-box verdict-warn"><h4>🧹 重置尚未完成，本次执行未受理</h4>
+        <p>${escapeHtml(err.data?.detail?.message || '请等待重置完成后再执行。')}</p></div>`;
+      return void ($('#verdict').innerHTML = html);
+    }
     html = `<div class="verdict-box verdict-warn"><h4>⏳ 操作被服务端拒绝</h4>
       <p>${escapeHtml(err.data?.detail?.message || '当前演练尚未结束')}</p></div>`;
   } else if (err.status) {
@@ -243,7 +250,7 @@ function renderBanner(s) {
   $('#bannerIcon').textContent = meta.icon;
   $('#bannerTitle').textContent = meta.title;
   const banner = $('#phaseBanner');
-  banner.className = `banner banner-${s.phase === 'idle' ? 'idle' : s.phase}`;
+  banner.className = `banner banner-${s.phase === 'idle' ? 'idle' : s.phase === 'resetting' ? 'warn' : s.phase}`;
 
   const run = s.run;
   let text = '';
@@ -251,6 +258,8 @@ function renderBanner(s) {
 
   if (s.phase === 'idle') {
     text = '填写预算、勾选端口后点击“校验方案”。校验通过才可执行断电；页面每 0.5 秒刷新交换机实际供电状态。';
+  } else if (s.phase === 'resetting') {
+    text = '正在取消在途作业并把全部端口恢复初始供电。此间收到的执行请求会等重置完成后再下发；请稍候。';
   } else if (s.phase === 'executing' && run) {
     const done = run.off_confirmed.length;
     text = `<span class="spinner"></span>已确认断电 <b>${done}/${run.port_ids.length}</b> 个端口；
@@ -298,7 +307,7 @@ function renderLog(logs) {
 /* ---------------- 按钮状态 ---------------- */
 
 function updateExecuteButton() {
-  const busy = snap && (snap.phase === 'executing' || snap.phase === 'rolling_back');
+  const busy = snap && (snap.phase === 'executing' || snap.phase === 'rolling_back' || snap.phase === 'resetting');
   const phaseAllows = !snap || snap.phase === 'idle' || snap.phase === 'restored';
   const match = lastReport && lastReport.ok && approvedSig === signature();
   $('#executeBtn').disabled = !!(busy || !phaseAllows || !match || selected.size === 0);
@@ -354,7 +363,7 @@ function renderState(s) {
   renderLog(s.logs);
   localCalc();
 
-  const busy = s.phase === 'executing' || s.phase === 'rolling_back';
+  const busy = s.phase === 'executing' || s.phase === 'rolling_back' || s.phase === 'resetting';
   updateControlsBusy(busy);
   updateExecuteButton();
 }
@@ -411,7 +420,9 @@ async function doExecute() {
   const oldText = btn.textContent;
   btn.textContent = '已下发…';
   try {
-    await postJSON('/api/execute', f);
+    const res = await postJSON('/api/execute', f);
+    // 以服务端回执为准：记录本次演练号，便于排查实际进度。
+    if (res && res.run_id) $('#verdict').dataset.runId = res.run_id;
     approvedSig = signature();
     await refresh();
     return true;
@@ -433,6 +444,7 @@ async function doReset() {
     lastReport = null;
     approvedSig = null;
     $('#verdict').innerHTML = '';
+    delete $('#verdict').dataset.runId;
     logClearMark = 0;
     await refresh();
   } catch (err) {

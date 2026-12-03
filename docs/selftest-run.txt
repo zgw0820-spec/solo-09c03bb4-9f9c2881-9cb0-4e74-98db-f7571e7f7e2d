@@ -1,4 +1,4 @@
-== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 01:23:45 ==
+== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 03:43:53 ==
 [PASS] 健康检查 /api/health
 [PASS] GET / 返回 200 — status=200
 [PASS] 首页含关键中文文案 — 标题/预算/门禁/按钮/部署说明
@@ -22,14 +22,24 @@
 [PASS] 故障演练已启动 — status=200
 [PASS] 断电进行中再次执行被 409 锁定 — status=409
 [PASS] 失败后到达 restored（回滚完成）
-[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796261025.3675563}]
+[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796269433.4694304}]
 [PASS] 回滚后 Gi1/0/3 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/4 实际供电 — status=powered msg=供电正常（回滚恢复完成）
 [PASS] 回滚后 Gi1/0/5 实际供电 — status=powered msg=断电未生效，回滚后确认供电正常
 [PASS] 回滚后实际负载回到 82.25W — active=82.25
 [PASS] 日志包含整体回滚与恢复完成
 [PASS] 恢复后重试请求被接受 — status=200
-[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/4', 'Gi1/0/5', 'Gi1/0/3']
+[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/3', 'Gi1/0/4', 'Gi1/0/5']
 [PASS] 指令被拒型失败同样触发回滚恢复
+[PASS] 交错前旧演练已下发 — d8a0a80d6faf
+[PASS] 重置期间的执行被受理并获得演练号 — {'ok': True, 'run_id': 'dd2f45a0db3b', 'phase': 'executing'}
+[PASS] 受理的执行在重置完成后真正下发并完成
+[PASS] 按回执演练号可查到实际进度
+[PASS] 旧演练迟到的断电未改动端口 — powered
+[PASS] 新演练所选端口实际断电 — off
+[PASS] 实际剩余负载=75.05W ≤ 预算 80W — active=75.05
+[PASS] 旧演练按回执号可查到 cancelled — cancelled
+[PASS] 重置快照全部端口供电、阶段 idle
+[PASS] 旧演练迟到的断电/恢复作业未再改动任何端口 — []
 
-== 自测结果：32 通过 / 0 失败 ==
+== 自测结果：42 通过 / 0 失败 ==
