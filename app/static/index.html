@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PoE 交换机换电源 · 功率核验演练台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">⚡</div>
+      <div class="brand-text">
+        <h1>接入交换机更换电源 · PoE 负载核验演练台</h1>
+        <p>场景：POE-SW-24P-G2 的 <b>PSU1 故障待更换</b>，网管须确认剩余电源 <b>PSU2</b> 能带得动其余 PoE 设备。
+           按端口<b>协商功率</b>核算；门禁等关键端口禁断；核算不通过则退回并保持原供电；断电失败自动回滚，恢复后方可重试。</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span class="health"><i id="healthDot" class="dot dot-ok"></i><span id="healthText">正在连接…</span></span>
+      <span id="phaseBadge" class="badge badge-idle">空闲</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左列：操作区 -->
+    <section class="col col-left">
+      <div class="card">
+        <h2><span class="step-no">1</span>填写剩余电源功率预算</h2>
+        <label class="field" for="budgetInput">
+          <span class="field-label">PSU2 在本次换电窗口可承担的 PoE 功率预算</span>
+          <div class="input-unit">
+            <input id="budgetInput" type="number" min="1" max="100000" step="0.5" value="75" inputmode="decimal">
+            <em>W</em>
+          </div>
+        </label>
+        <div class="chips" id="budgetChips" role="group" aria-label="预算快捷值">
+          <button type="button" class="chip" data-budget="45">45W</button>
+          <button type="button" class="chip" data-budget="60">60W</button>
+          <button type="button" class="chip is-active" data-budget="75">75W</button>
+          <button type="button" class="chip" data-budget="100">100W</button>
+        </div>
+        <div class="metrics">
+          <div class="metric"><label>当前协商总负载</label><strong id="totalLoad">–</strong></div>
+          <div class="metric"><label>勾选端口合计</label><strong id="selectedLoad">–</strong></div>
+          <div class="metric metric-accent"><label>断电后剩余负载</label><strong id="afterLoad">–</strong></div>
+        </div>
+        <div class="bar-wrap" title="断电后剩余负载占预算比例">
+          <div class="bar"><div id="budgetBarFill" class="bar-fill"></div></div>
+          <span id="budgetBarLabel" class="bar-label">–</span>
+        </div>
+        <p class="hint">预算请按 PSU2 铭牌 PoE 功率与冗余要求据实填写；核算口径为各端口协商功率之和。</p>
+      </div>
+
+      <div class="card">
+        <h2><span class="step-no">2</span>勾选要断电的端口</h2>
+        <p class="hint">可勾选拟在换电期间下线的非关键设备端口。带 <span class="tag tag-critical">关键·禁断</span>
+           的门禁等端口即使勾选，校验也会拒绝并保持原供电。</p>
+        <div class="port-table" id="portList" role="group" aria-label="端口勾选列表"></div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-mini" id="selectSafeBtn">勾选非关键大负载（Gi1/0/3、Gi1/0/5）</button>
+          <button type="button" class="btn btn-mini" id="clearSelBtn">清空勾选</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step-no">3</span>样例交换机模拟参数</h2>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">断电延迟下限（秒）</span>
+            <input id="delayMin" type="number" min="0" max="10" step="0.1" value="0.3">
+          </label>
+          <label class="field">
+            <span class="field-label">断电延迟上限（秒）</span>
+            <input id="delayMax" type="number" min="0" max="10" step="0.1" value="1.2">
+          </label>
+          <label class="field">
+            <span class="field-label">恢复延迟（秒）</span>
+            <input id="restoreDelay" type="number" min="0" max="10" step="0.1" value="0.5">
+          </label>
+          <label class="field">
+            <span class="field-label">故障注入端口</span>
+            <select id="faultPort"><option value="">无故障（正常断电）</option></select>
+          </label>
+          <label class="field field-wide">
+            <span class="field-label">故障类型</span>
+            <select id="faultMode">
+              <option value="timeout">断电确认超时无响应</option>
+              <option value="rejected">交换机拒绝断电指令</option>
+            </select>
+          </label>
+        </div>
+        <div class="scenario-row">
+          <span class="scenario-title">快速演练：</span>
+          <button type="button" class="btn btn-mini scenario" data-scenario="success">✅ 成功路径</button>
+          <button type="button" class="btn btn-mini scenario" data-scenario="overbudget">📉 超预算退回</button>
+          <button type="button" class="btn btn-mini scenario" data-scenario="critical">🚫 选中门禁退回</button>
+          <button type="button" class="btn btn-mini scenario" data-scenario="fault">⚠️ 失败回滚重试</button>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <button id="validateBtn" class="btn btn-secondary">① 校验方案</button>
+        <button id="executeBtn" class="btn btn-primary" disabled>② 执行断电</button>
+        <button id="resetBtn" class="btn btn-ghost">重置演练</button>
+      </div>
+      <div id="verdict" class="verdict" aria-live="polite"></div>
+    </section>
+
+    <!-- 右列：状态与日志 -->
+    <section class="col col-right">
+      <div id="phaseBanner" class="banner banner-idle" aria-live="polite">
+        <div class="banner-icon" id="bannerIcon">🧭</div>
+        <div class="banner-body">
+          <h3 id="bannerTitle">待命</h3>
+          <p id="bannerText">填写预算、勾选端口后点击“校验方案”。校验通过才可执行断电；页面每 0.5 秒刷新交换机实际供电状态。</p>
+          <div class="banner-actions" id="bannerActions"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>端口实际供电状态 <span class="live-pill"><i class="live-dot"></i>实时</span></h2>
+        <div class="status-grid" id="statusGrid"></div>
+        <div class="summary-strip" id="summaryStrip"></div>
+      </div>
+
+      <div class="card log-card">
+        <div class="log-head">
+          <h2>操作事件日志</h2>
+          <button type="button" class="btn btn-mini" id="logClearBtn">清屏</button>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+
+      <details class="card rules-card">
+        <summary>演练规则与判定口径</summary>
+        <ol class="rules">
+          <li>核算口径为各端口的 <b>PoE 协商功率</b>（negotiated power），不是 PoE 等级最大功率。</li>
+          <li>勾选 <b>门禁控制器</b> 等关键端口时，无论预算是否充足，校验均拒绝：不执行任何断电，保持原供电。</li>
+          <li>断开所选端口后 <code>剩余负载 = 总协商负载 − 所选端口协商功率合计</code>；若 <code>剩余负载 &gt; 预算</code>，方案退回。</li>
+          <li>方案通过后，所选端口按各自模拟延迟陆续断电；所有所选端口都出现“已确认断电”后，才提示“可以拆卸 PSU1”。</li>
+          <li>若某端口断电失败，系统回滚本次全部操作：已断电端口恢复供电，延迟较晚才断电的端口同样恢复；回滚完成前“执行断电/重试”被服务端拒绝（HTTP 409）。</li>
+          <li>回滚完成（阶段 restored）后才可再次执行；把故障注入改为“无故障”即可走通成功路径。</li>
+        </ol>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>FastAPI + 原生前端 · Docker Compose 启动：<code>docker compose up --build</code></span>
+    <span>API 文档：<a href="/docs" target="_blank" rel="noopener">/docs</a> · 健康检查：<a href="/api/health" target="_blank" rel="noopener">/api/health</a></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

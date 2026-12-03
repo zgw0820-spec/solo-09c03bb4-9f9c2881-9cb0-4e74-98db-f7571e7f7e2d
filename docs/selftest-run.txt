@@ -1,0 +1,35 @@
+== PoE 换电源演练台自测  target=http://127.0.0.1:8000  time=2026-12-03 01:23:45 ==
+[PASS] 健康检查 /api/health
+[PASS] GET / 返回 200 — status=200
+[PASS] 首页含关键中文文案 — 标题/预算/门禁/按钮/部署说明
+[PASS] 静态资源 app.js 可访问
+[PASS] 静态资源 styles.css 可访问
+[PASS] 样例交换机 10 个端口 — actual=10
+[PASS] 关键端口为两台门禁控制器 — ['Gi1/0/1', 'Gi1/0/2']
+[PASS] 协商总负载 82.25W — actual=82.25
+[PASS] 校验关键端口返回 200 且 ok=false
+[PASS] 退回原因指明关键端口/门禁 — 端口 Gi1/0/1（东门门禁控制器）是关键端口（门禁系统（安防关键设备，断电会导致出入口失控）），按规程禁止断电；方案退回，交换机保持原供电。
+[PASS] 关键端口被拒后状态不变（idle + 全供电）
+[PASS] 超预算方案 ok=false
+[PASS] 核算数字 剩余 51.15W > 预算 40W — after=51.15
+[PASS] 可行方案 ok=true（断球机后 64.25W ≤ 75W） — after=64.25 headroom=10.75
+[PASS] 执行成功路径 POST /api/execute 200 — status=200
+[PASS] 到达 ready_remove（提示可拆）
+[PASS] Gi1/0/3 实际状态 off — 已确认断电，PoE 输出关闭
+[PASS] 实际在供负载=64.25W — active=64.25
+[PASS] ready_remove 后重复执行被 409 拒绝 — status=409
+[PASS] 重置后全部端口恢复供电、负载回到 82.25W
+[PASS] 故障演练已启动 — status=200
+[PASS] 断电进行中再次执行被 409 锁定 — status=409
+[PASS] 失败后到达 restored（回滚完成）
+[PASS] 记录了 Gi1/0/5 超时失败 — [{'port_id': 'Gi1/0/5', 'name': '办公区无线 AP', 'mode': 'timeout', 'detail': '断电确认超时无响应（模拟失败）', 'at': 1796261025.3675563}]
+[PASS] 回滚后 Gi1/0/3 实际供电 — status=powered msg=供电正常（回滚恢复完成）
+[PASS] 回滚后 Gi1/0/4 实际供电 — status=powered msg=供电正常（回滚恢复完成）
+[PASS] 回滚后 Gi1/0/5 实际供电 — status=powered msg=断电未生效，回滚后确认供电正常
+[PASS] 回滚后实际负载回到 82.25W — active=82.25
+[PASS] 日志包含整体回滚与恢复完成
+[PASS] 恢复后重试请求被接受 — status=200
+[PASS] 重试走通：三端口全部 off 并到达 ready_remove — ['Gi1/0/4', 'Gi1/0/5', 'Gi1/0/3']
+[PASS] 指令被拒型失败同样触发回滚恢复
+
+== 自测结果：32 通过 / 0 失败 ==
